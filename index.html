@@ -43,7 +43,7 @@ const REPORTS={review:'Review_Report',kra:'KRA_Report',goal:'Goal_Report',compet
 const STAGE={HEAD_SUBMITTED:'Department Head Rating Submitted',HEAD_APPROVED:'Department Head Rating Submitted',APPROVED:'Approved'};
 const FINAL_SELF_WEIGHT=50,FINAL_HEAD_WEIGHT=50;
 const state={reviews:[],employees:[],review:null,kras:[],competencies:[],training:[],settings:{kraWeight:80,roleWeight:20}};
-console.log('HR FINAL REVIEW VERSION: 2026-08-14-CALCULATION-FINAL-FIX-01');
+console.log('HR FINAL REVIEW VERSION: 2026-08-14-STAGE-SERVER-FIX-02');
 function showModal(title,message,type){document.getElementById('modalTitle').textContent=title||'Message';document.getElementById('modalMessage').textContent=message||'';document.getElementById('modalBox').className='modal'+(type?' '+type:'');document.getElementById('modalBackdrop').classList.remove('hidden')}
 function closeModal(){document.getElementById('modalBackdrop').classList.add('hidden')}function modalBackdropClick(e){if(e.target.id==='modalBackdrop')closeModal()}
 function setStatus(msg,ok){const e=document.getElementById('statusText');e.textContent=msg||'';e.classList.remove('ok','bad');if(ok===true)e.classList.add('ok');if(ok===false)e.classList.add('bad')}
@@ -121,6 +121,15 @@ async function loadInitial(){
       getAll(REPORTS.employees)
     ]);
     const reviews=(result[0]||[]).slice().sort(idCompareDesc);
+
+    // Server-side criteria already confirmed every row is at
+    // Department Head Rating Submitted. Preserve that confirmation even
+    // when Process_Stage is hidden/not returned by Review_Report.
+    reviews.forEach(function(r){
+      r._resolvedStage=STAGE.HEAD_SUBMITTED;
+      if(!textValue(r.Process_Stage).trim())r.Process_Stage=STAGE.HEAD_SUBMITTED;
+    });
+
     const masters=result[1]||[];
     const map={};masters.forEach(r=>map[String(r.ID)]={ID:String(r.ID),name:employeeName(r),department:textValue(r.Department)});
     state.reviews=reviews;
@@ -134,10 +143,28 @@ async function loadInitial(){
 
 function findEmployee(id){return state.employees.find(e=>String(e.ID)===String(id))||null}
 async function findReview(empId,q,y){
-  const matches=state.reviews.filter(r=>lookupId(r.Employee_Lookup)===String(empId)&&same(r.Quarter,q)&&same(r.Year_field,y)&&textValue(r.Process_Stage).trim()===STAGE.HEAD_SUBMITTED).sort(idCompareDesc);
-  if(matches.length)return matches[0];
+  // state.reviews was loaded through a server-side Head Submitted filter.
+  // Do not require Process_Stage to be visible in the returned row.
+  const matches=state.reviews
+    .filter(r=>lookupId(r.Employee_Lookup)===String(empId)&&same(r.Quarter,q)&&same(r.Year_field,y))
+    .sort(idCompareDesc);
+
+  if(matches.length){
+    matches[0]._resolvedStage=STAGE.HEAD_SUBMITTED;
+    if(!textValue(matches[0].Process_Stage).trim())matches[0].Process_Stage=STAGE.HEAD_SUBMITTED;
+    return matches[0];
+  }
+
   const base='Employee_Lookup == '+String(empId)+' && Quarter == "'+criteriaEscape(q)+'" && Year_field == '+String(y)+' && Process_Stage == "'+STAGE.HEAD_SUBMITTED+'"';
-  const rows=await getAll(REPORTS.review,'('+base+')');rows.sort(idCompareDesc);return rows[0]||null;
+  const rows=await getAll(REPORTS.review,'('+base+')');
+  rows.sort(idCompareDesc);
+
+  if(rows.length){
+    rows[0]._resolvedStage=STAGE.HEAD_SUBMITTED;
+    if(!textValue(rows[0].Process_Stage).trim())rows[0].Process_Stage=STAGE.HEAD_SUBMITTED;
+  }
+
+  return rows[0]||null;
 }
 
 async function loadAppraisal(){
@@ -157,7 +184,7 @@ async function loadAppraisal(){
     setStatus('Loaded Department Head submitted appraisal for '+q+' / '+y+'.',true);
   }catch(err){friendlyError(err,'Appraisal could not be loaded.')}
 }
-function render(){const emp=findEmployee(document.getElementById('empSelect').value);document.getElementById('resultArea').classList.remove('hidden');document.getElementById('rvEmployee').textContent=emp?emp.name:'-';document.getElementById('rvDepartment').textContent=textValue(state.review.Department)||'-';document.getElementById('rvAppraiser').textContent=textValue(state.review.Appraiser_Name)||'-';document.getElementById('rvPeriod').textContent=textValue(state.review.Quarter)+' / '+textValue(state.review.Year_field);document.getElementById('statusBadge').textContent=textValue(state.review.Process_Stage)||STAGE.HEAD_SUBMITTED;document.getElementById('rvKraWeight').textContent=state.settings.kraWeight+'%';document.getElementById('rvRoleWeight').textContent=state.settings.roleWeight+'%';document.getElementById('rvTotalWeight').textContent=round2(state.settings.kraWeight+state.settings.roleWeight)+'%';document.getElementById('rvFac').textContent=textValue(state.review.Facilitating_Factors1)||'-';document.getElementById('rvCon').textContent=textValue(state.review.Constraining_Factors)||'-';document.getElementById('rvOut').textContent=textValue(state.review.Outstanding_Achievement)||'-';document.getElementById('rvLearn').textContent=textValue(state.review.My_Learnings)||'-';document.getElementById('rvComments').textContent=textValue(state.review.Appraiser_Comments)||'-';renderKras();renderAttrs();renderSummary();document.getElementById('pdfBtn').disabled=false;document.getElementById('approveBtn').disabled=false}
+function render(){const emp=findEmployee(document.getElementById('empSelect').value);document.getElementById('resultArea').classList.remove('hidden');document.getElementById('rvEmployee').textContent=emp?emp.name:'-';document.getElementById('rvDepartment').textContent=textValue(state.review.Department)||'-';document.getElementById('rvAppraiser').textContent=textValue(state.review.Appraiser_Name)||'-';document.getElementById('rvPeriod').textContent=textValue(state.review.Quarter)+' / '+textValue(state.review.Year_field);document.getElementById('statusBadge').textContent=textValue(state.review._resolvedStage)||textValue(state.review.Process_Stage)||STAGE.HEAD_SUBMITTED;document.getElementById('rvKraWeight').textContent=state.settings.kraWeight+'%';document.getElementById('rvRoleWeight').textContent=state.settings.roleWeight+'%';document.getElementById('rvTotalWeight').textContent=round2(state.settings.kraWeight+state.settings.roleWeight)+'%';document.getElementById('rvFac').textContent=textValue(state.review.Facilitating_Factors1)||'-';document.getElementById('rvCon').textContent=textValue(state.review.Constraining_Factors)||'-';document.getElementById('rvOut').textContent=textValue(state.review.Outstanding_Achievement)||'-';document.getElementById('rvLearn').textContent=textValue(state.review.My_Learnings)||'-';document.getElementById('rvComments').textContent=textValue(state.review.Appraiser_Comments)||'-';renderKras();renderAttrs();renderSummary();document.getElementById('pdfBtn').disabled=false;document.getElementById('approveBtn').disabled=false}
 function renderKras(){document.getElementById('kraArea').innerHTML=state.kras.length?state.kras.map(p=>'<div class="kra-card"><div class="goal-head">'+esc(textValue(p.kra.KRA_Name))+' <span style="font-weight:400;color:var(--muted)">- KRA Weight '+esc(textValue(p.kra.Weightage))+'%</span></div><div style="font-size:12px;color:var(--muted)">'+esc(textValue(p.kra.Description))+'</div>'+p.goals.map(g=>'<div class="goal-grid"><div><label>Task</label><div class="readonly">'+esc(fullGoalText(g))+'</div></div><div><label>Achievement</label><div class="readonly">'+esc(textValue(g.Achievement)||'-')+'</div></div><div><label>Weight</label><div class="readonly">'+esc(textValue(g.Weightage))+'%</div></div><div><label>Self</label><div class="readonly">'+esc(textValue(g.Self_Rating).trim()===''?'—':textValue(g.Self_Rating))+'</div></div><div><label>Head</label><div class="readonly">'+esc(textValue(g.Appraiser_Rating).trim()===''?'—':textValue(g.Appraiser_Rating))+'</div></div></div>').join('')+'</div>').join(''):'<div class="readonly">No KRA records found.</div>'}
 function renderAttrs(){document.getElementById('attrArea').innerHTML=state.competencies.length?state.competencies.map(a=>'<div class="attr-grid"><div><label>Attribute</label><div class="readonly">'+esc(textValue(a.Attribute_Name))+'</div></div><div><label>Weight</label><div class="readonly">'+esc(textValue(a.Weightage))+'%</div></div><div><label>Self</label><div class="readonly">'+esc(textValue(a.Rating).trim()===''?'—':textValue(a.Rating))+'</div></div><div><label>Head</label><div class="readonly">'+esc(textValue(a.Appraiser_Rating).trim()===''?'—':textValue(a.Appraiser_Rating))+'</div></div></div>').join(''):'<div class="readonly">No Role Attributes found.</div>'}
 function explicitRating(value){
