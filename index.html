@@ -43,7 +43,7 @@ const REPORTS={review:'Review_Report',kra:'KRA_Report',goal:'Goal_Report',compet
 const STAGE={HEAD_SUBMITTED:'Department Head Rating Submitted',HEAD_APPROVED:'Department Head Rating Submitted',APPROVED:'Approved'};
 const FINAL_SELF_WEIGHT=50,FINAL_HEAD_WEIGHT=50;
 const state={reviews:[],employees:[],review:null,kras:[],competencies:[],training:[],settings:{kraWeight:80,roleWeight:20}};
-console.log('HR FINAL REVIEW VERSION: 2026-08-14-AUTO-OVERALL-FIX-02');
+console.log('HR FINAL REVIEW VERSION: 2026-08-14-CALCULATION-FINAL-FIX-01');
 function showModal(title,message,type){document.getElementById('modalTitle').textContent=title||'Message';document.getElementById('modalMessage').textContent=message||'';document.getElementById('modalBox').className='modal'+(type?' '+type:'');document.getElementById('modalBackdrop').classList.remove('hidden')}
 function closeModal(){document.getElementById('modalBackdrop').classList.add('hidden')}function modalBackdropClick(e){if(e.target.id==='modalBackdrop')closeModal()}
 function setStatus(msg,ok){const e=document.getElementById('statusText');e.textContent=msg||'';e.classList.remove('ok','bad');if(ok===true)e.classList.add('ok');if(ok===false)e.classList.add('bad')}
@@ -54,77 +54,239 @@ function same(a,b){return textValue(a).trim()===String(b).trim()}function number
 function errorText(err){let s='';try{s=((err&&err.responseText)||'')+' '+((err&&err.message)||'')+' '+((err&&err.description)||'')+' '+((err&&err.code)||'')}catch(e){}return s}function noData(err){const t=errorText(err);return t.indexOf('3100')>=0||t.indexOf('No Data Available')>=0}
 function friendlyError(err,context){console.error(context,err);showModal('Action could not be completed',(context||'Unable to complete this action.')+'\n\nPlease try again.','error')}
 function getAll(reportName,criteria){let page=1,out=[];function next(){const config={reportName,page,pageSize:200};if(criteria)config.criteria=criteria;return ZOHO.CREATOR.API.getAllRecords(config).then(r=>{const rows=r&&r.data?r.data:[];out=out.concat(rows);if(rows.length<200||page>=50)return out;page++;return next()}).catch(err=>{if(noData(err))return out;throw err})}return next()}
-async function getOptional(reportName){try{return await getAll(reportName)}catch(err){console.warn('Optional report unavailable: '+reportName,err);return[]}}
+async function getOptional(reportName,criteria){try{return await getAll(reportName,criteria)}catch(err){console.warn('Optional report unavailable: '+reportName,err);return[]}}
 function updateRecord(reportName,id,fields){const wrapped={reportName,id:String(id),data:{data:fields}};return ZOHO.CREATOR.API.updateRecord(wrapped).then(r=>{if(r&&r.code==3000)return r.data;throw r}).catch(err=>{const t=errorText(err);if(t.indexOf('2945')>=0||t.indexOf('EXTRA_KEY_FOUND_IN_JSON')>=0){return ZOHO.CREATOR.API.updateRecord({reportName,id:String(id),data:fields}).then(r=>{if(r&&r.code==3000)return r.data;throw r})}throw err})}
+
+/* =====================================================
+   EXACT APPRAISAL SCOPE
+
+   Every new appraisal gets one Appraisal_Key.
+   The same key is stored on Review, KRA, Goal,
+   Competency and Training Need records.
+
+   This prevents old records from another appraisal,
+   even for the same employee / quarter / year,
+   from appearing in Self, Head or HR review.
+===================================================== */
+function criteriaEscape(value){return String(value===null||value===undefined?'':value).replace(/\\/g,'\\\\').replace(/"/g,'\\"')}
+function makeAppraisalKey(empId,quarter,year){return 'APPR-'+String(empId)+'-'+String(quarter)+'-'+String(year)+'-'+Date.now()}
+function appraisalKey(review){return textValue(review&&review.Appraisal_Key).trim()}
+function idCompareDesc(a,b){const x=String(a&&a.ID||''),y=String(b&&b.ID||'');if(x.length!==y.length)return y.length-x.length;return y.localeCompare(x)}
+function chooseLatestWeightedSet(rows,targetWeight,weightGetter){
+  const sorted=(rows||[]).slice().sort(idCompareDesc);
+  const target=Math.max(0,Math.round(numberValue(targetWeight,0)*100));
+  if(!sorted.length||target<=0)return sorted;
+  const dp=new Array(target+1).fill(null);dp[0]=[];
+  for(const row of sorted){
+    const w=Math.max(0,Math.round(numberValue(weightGetter(row),0)*100));
+    if(w<=0||w>target)continue;
+    for(let sum=target;sum>=w;sum--){
+      if(dp[sum]===null&&dp[sum-w]!==null)dp[sum]=dp[sum-w].concat([row]);
+    }
+    if(dp[target])return dp[target];
+  }
+  for(let sum=target;sum>=0;sum--){if(dp[sum]&&dp[sum].length)return dp[sum]}
+  return sorted;
+}
+function employeeRecordMatches(field,empId,empName){const id=lookupId(field);if(id&&String(id)===String(empId))return true;return textValue(field).trim()===String(empName||'').trim()}
+async function safeTagRecord(reportName,id,key){if(!id||!key)return;try{await updateRecord(reportName,id,{Appraisal_Key:key})}catch(e){console.warn('Could not tag legacy record with Appraisal_Key:',reportName,id,e)}}
+
 function employeeName(record){const v=record&&record.Employee_Name;if(!v)return String(record&&record.ID||'');if(typeof v==='string')return v;if(typeof v==='object')return String(v.display_value||v.zc_display_value||[v.prefix,v.first_name,v.last_name,v.suffix].filter(Boolean).join(' ')||record.ID||'');return String(v)}
 function employeeFieldMatches(field,id,name){const fid=lookupId(field);if(fid&&String(fid)===String(id))return true;return textValue(field).trim()===String(name||'').trim()}function fullGoalText(g){return textValue(g&&g.Description)||textValue(g&&g.Goal_Name)}
+
+async function loadExactHrDataset(review,emp,q,y){
+  const key=appraisalKey(review);
+  if(key){
+    const c='(Appraisal_Key == "'+criteriaEscape(key)+'")';
+    const results=await Promise.all([getAll(REPORTS.kra,c),getAll(REPORTS.goal,c),getAll(REPORTS.competency,c),getOptional(REPORTS.training,c)]);
+    const ids={};results[0].forEach(k=>ids[String(k.ID)]=true);
+    return {key:key,kras:results[0],goals:results[1].filter(g=>ids[lookupId(g.KRA)]),attrs:results[2],training:results[3]||[]};
+  }
+  const results=await Promise.all([getAll(REPORTS.kra),getAll(REPORTS.goal),getAll(REPORTS.competency),getOptional(REPORTS.training)]);
+  const candidateKras=results[0].filter(k=>employeeRecordMatches(k.Employee_Name,emp.ID,emp.name)&&same(k.Quarter,q)&&same(k.Year_field1,y));
+  const candidateAttrs=results[2].filter(a=>employeeRecordMatches(a.Employee_Name1,emp.ID,emp.name)&&same(a.Quarter,q)&&same(a.Year_field1,y));
+  const kras=chooseLatestWeightedSet(candidateKras,numberValue(review.KRA_Section_Weight,80),k=>k.Weightage);
+  const attrs=chooseLatestWeightedSet(candidateAttrs,numberValue(review.Role_Attribute_Weight,20),a=>a.Weightage);
+  const ids={};kras.forEach(k=>ids[String(k.ID)]=true);
+  const goals=results[1].filter(g=>ids[lookupId(g.KRA)]);
+  const training=(results[3]||[]).filter(t=>textValue(t.Employee_Name).trim()===emp.name.trim()&&same(t.Quarter1,q)&&same(t.Year_field,y));
+  return {key:'',kras:kras,goals:goals,attrs:attrs,training:training};
+}
+
 async function loadInitial(){
-  setStatus('Loading Department Head submitted appraisals...',null);
+  setStatus('Loading Department Head Rating Submitted appraisals...',null);
   try{
-    const current=await getAll(REPORTS.review,'(Process_Stage == "'+STAGE.HEAD_SUBMITTED+'")');
-    const legacy=await getAll(REPORTS.review,'(Process_Stage == "Head Approved")');
-    const pending=[];
-    const seenReview={};
-    current.concat(legacy).forEach(function(r){
-      const id=String(r.ID||'');
-      if(!id||seenReview[id])return;
-      seenReview[id]=true;
-      pending.push(r);
-    });
-
-    const masters=await getAll(REPORTS.employees);
-    const map={};
-    masters.forEach(r=>map[String(r.ID)]={ID:String(r.ID),name:employeeName(r),department:textValue(r.Department)});
-
-    for(const r of pending){
-      if(textValue(r.Process_Stage).trim()==='Head Approved'){
-        r.Process_Stage=STAGE.HEAD_SUBMITTED;
-        try{await updateRecord(REPORTS.review,r.ID,{Status:'Submitted for Approval',Process_Stage:STAGE.HEAD_SUBMITTED});}
-        catch(migrateErr){console.warn('Legacy Head Approved stage could not be migrated.',migrateErr);}
-      }
-    }
-
-    state.reviews=pending;
+    const result=await Promise.all([
+      getAll(REPORTS.review,'(Process_Stage == "'+STAGE.HEAD_SUBMITTED+'")'),
+      getAll(REPORTS.employees)
+    ]);
+    const reviews=(result[0]||[]).slice().sort(idCompareDesc);
+    const masters=result[1]||[];
+    const map={};masters.forEach(r=>map[String(r.ID)]={ID:String(r.ID),name:employeeName(r),department:textValue(r.Department)});
+    state.reviews=reviews;
     const seen={},employees=[];
-    pending.forEach(function(r){
-      const id=lookupId(r.Employee_Lookup);
-      if(!id||seen[id])return;
-      seen[id]=true;
-      const master=map[id];
-      employees.push({ID:id,name:(master&&master.name)||textValue(r.Employee_Lookup)||id,department:textValue(r.Department)||(master&&master.department)||''});
-    });
-
+    reviews.forEach(r=>{const id=lookupId(r.Employee_Lookup);if(!id||seen[id])return;seen[id]=true;const master=map[String(id)]||null;employees.push({ID:String(id),name:(master&&master.name)||textValue(r.Employee_Lookup)||String(id),department:textValue(r.Department)||(master&&master.department)||''})});
     state.employees=employees;
     document.getElementById('empSelect').innerHTML='<option value="">-- Select --</option>'+employees.map(e=>'<option value="'+esc(e.ID)+'">'+esc(e.name)+'</option>').join('');
-    setStatus(employees.length?employees.length+' appraisal(s) ready for HR Final Review.':'No Department Head submitted appraisals waiting for HR.',true);
-  }catch(err){
-    friendlyError(err,'HR pending appraisals could not be loaded.');
-    setStatus('Load failed.',false);
-  }
+    setStatus(employees.length?employees.length+' appraisal(s) ready for HR Final Review.':'No Department Head Rating Submitted appraisals waiting for HR.',true);
+  }catch(err){friendlyError(err,'HR pending appraisals could not be loaded.');setStatus('Load failed.',false)}
 }
+
 function findEmployee(id){return state.employees.find(e=>String(e.ID)===String(id))||null}
 async function findReview(empId,q,y){
-  const local=state.reviews.find(r=>lookupId(r.Employee_Lookup)===String(empId)&&same(r.Quarter,q)&&same(r.Year_field,y));
-  if(local)return local;
-
-  const base='Employee_Lookup == '+String(empId)+' && Quarter == "'+String(q).replace(/"/g,'\\"')+'" && Year_field == '+String(y);
-  let rows=await getAll(REPORTS.review,'('+base+' && Process_Stage == "'+STAGE.HEAD_SUBMITTED+'")');
-  if(rows.length)return rows[0];
-
-  rows=await getAll(REPORTS.review,'('+base+' && Process_Stage == "Head Approved")');
-  return rows[0]||null;
+  const matches=state.reviews.filter(r=>lookupId(r.Employee_Lookup)===String(empId)&&same(r.Quarter,q)&&same(r.Year_field,y)&&textValue(r.Process_Stage).trim()===STAGE.HEAD_SUBMITTED).sort(idCompareDesc);
+  if(matches.length)return matches[0];
+  const base='Employee_Lookup == '+String(empId)+' && Quarter == "'+criteriaEscape(q)+'" && Year_field == '+String(y)+' && Process_Stage == "'+STAGE.HEAD_SUBMITTED+'"';
+  const rows=await getAll(REPORTS.review,'('+base+')');rows.sort(idCompareDesc);return rows[0]||null;
 }
-async function loadAppraisal(){const empId=document.getElementById('empSelect').value,q=document.getElementById('quarterSelect').value,y=document.getElementById('yearSelect').value,emp=findEmployee(empId);if(!emp){showModal('HR Final Review','Select an employee.','error');return}setStatus('Loading appraisal...',null);try{const review=await findReview(empId,q,y);if(!review){showModal('HR Final Review','No Department Head submitted appraisal was found for this Employee / Quarter / Year.','error');return}const results=await Promise.all([getAll(REPORTS.kra),getAll(REPORTS.goal),getAll(REPORTS.competency),getOptional(REPORTS.training)]);const kras=results[0].filter(k=>employeeFieldMatches(k.Employee_Name,empId,emp.name)&&same(k.Quarter,q)&&same(k.Year_field1,y));const goals=results[1];const attrs=results[2].filter(a=>employeeFieldMatches(a.Employee_Name1,empId,emp.name)&&same(a.Quarter,q)&&same(a.Year_field1,y));state.review=review;state.kras=kras.map(k=>({kra:k,goals:goals.filter(g=>lookupId(g.KRA)===String(k.ID))}));state.competencies=attrs;state.training=(results[3]||[]).filter(t=>textValue(t.Employee_Name).trim()===emp.name.trim()&&same(t.Quarter1,q)&&same(t.Year_field,y));resolvePerformanceWeights();render();setStatus('Loaded for HR Final Review.',true)}catch(err){friendlyError(err,'Appraisal could not be loaded.')}}
+
+async function loadAppraisal(){
+  const empId=document.getElementById('empSelect').value,q=document.getElementById('quarterSelect').value,y=document.getElementById('yearSelect').value,emp=findEmployee(empId);
+  if(!emp){showModal('HR Final Review','Select an employee.','error');return}
+  setStatus('Loading this appraisal only...',null);
+  try{
+    const review=await findReview(empId,q,y);
+    if(!review){showModal('HR Final Review','No Department Head submitted appraisal was found for this Employee / Quarter / Year.','error');return}
+    const dataset=await loadExactHrDataset(review,emp,q,y);
+    state.review=review;
+    state.kras=dataset.kras.map(k=>({kra:k,goals:dataset.goals.filter(g=>lookupId(g.KRA)===String(k.ID))}));
+    state.competencies=dataset.attrs;
+    state.training=dataset.training||[];
+    resolvePerformanceWeights();
+    render();
+    setStatus('Loaded Department Head submitted appraisal for '+q+' / '+y+'.',true);
+  }catch(err){friendlyError(err,'Appraisal could not be loaded.')}
+}
 function render(){const emp=findEmployee(document.getElementById('empSelect').value);document.getElementById('resultArea').classList.remove('hidden');document.getElementById('rvEmployee').textContent=emp?emp.name:'-';document.getElementById('rvDepartment').textContent=textValue(state.review.Department)||'-';document.getElementById('rvAppraiser').textContent=textValue(state.review.Appraiser_Name)||'-';document.getElementById('rvPeriod').textContent=textValue(state.review.Quarter)+' / '+textValue(state.review.Year_field);document.getElementById('statusBadge').textContent=textValue(state.review.Process_Stage)||STAGE.HEAD_SUBMITTED;document.getElementById('rvKraWeight').textContent=state.settings.kraWeight+'%';document.getElementById('rvRoleWeight').textContent=state.settings.roleWeight+'%';document.getElementById('rvTotalWeight').textContent=round2(state.settings.kraWeight+state.settings.roleWeight)+'%';document.getElementById('rvFac').textContent=textValue(state.review.Facilitating_Factors1)||'-';document.getElementById('rvCon').textContent=textValue(state.review.Constraining_Factors)||'-';document.getElementById('rvOut').textContent=textValue(state.review.Outstanding_Achievement)||'-';document.getElementById('rvLearn').textContent=textValue(state.review.My_Learnings)||'-';document.getElementById('rvComments').textContent=textValue(state.review.Appraiser_Comments)||'-';renderKras();renderAttrs();renderSummary();document.getElementById('pdfBtn').disabled=false;document.getElementById('approveBtn').disabled=false}
-function renderKras(){document.getElementById('kraArea').innerHTML=state.kras.length?state.kras.map(p=>'<div class="kra-card"><div class="goal-head">'+esc(textValue(p.kra.KRA_Name))+' <span style="font-weight:400;color:var(--muted)">- KRA Weight '+esc(textValue(p.kra.Weightage))+'%</span></div><div style="font-size:12px;color:var(--muted)">'+esc(textValue(p.kra.Description))+'</div>'+p.goals.map(g=>'<div class="goal-grid"><div><label>Task</label><div class="readonly">'+esc(fullGoalText(g))+'</div></div><div><label>Achievement</label><div class="readonly">'+esc(textValue(g.Achievement)||'-')+'</div></div><div><label>Weight</label><div class="readonly">'+esc(textValue(g.Weightage))+'%</div></div><div><label>Self</label><div class="readonly">'+esc(textValue(g.Self_Rating)||'0')+'</div></div><div><label>Head</label><div class="readonly">'+esc(textValue(g.Appraiser_Rating)||'0')+'</div></div></div>').join('')+'</div>').join(''):'<div class="readonly">No KRA records found.</div>'}
-function renderAttrs(){document.getElementById('attrArea').innerHTML=state.competencies.length?state.competencies.map(a=>'<div class="attr-grid"><div><label>Attribute</label><div class="readonly">'+esc(textValue(a.Attribute_Name))+'</div></div><div><label>Weight</label><div class="readonly">'+esc(textValue(a.Weightage))+'%</div></div><div><label>Self</label><div class="readonly">'+esc(textValue(a.Rating)||'0')+'</div></div><div><label>Head</label><div class="readonly">'+esc(textValue(a.Appraiser_Rating)||'0')+'</div></div></div>').join(''):'<div class="readonly">No Role Attributes found.</div>'}
-function weightedRating(items,ratingGetter,weightGetter){let sum=0,w=0,count=0,plain=0;items.forEach(i=>{const r=numberValue(ratingGetter(i),NaN);if(!Number.isFinite(r))return;const wt=Math.max(0,numberValue(weightGetter(i),0));plain+=r;count++;if(wt>0){sum+=r*wt;w+=wt}});return w>0?sum/w:(count?plain/count:0)}
-function resolvePerformanceWeights(){const reviewKra=optionalNumber(state.review&&state.review.KRA_Section_Weight),reviewRole=optionalNumber(state.review&&state.review.Role_Attribute_Weight),reviewTotal=(reviewKra===null?0:reviewKra)+(reviewRole===null?0:reviewRole);let kraWeight=reviewKra,roleWeight=reviewRole,source='Review';if(reviewKra===null||reviewRole===null||reviewTotal<=0){const kraTotal=state.kras.reduce((sum,p)=>sum+Math.max(0,numberValue(p&&p.kra&&p.kra.Weightage,0)),0);const roleTotal=state.competencies.reduce((sum,a)=>sum+Math.max(0,numberValue(a&&a.Weightage,0)),0);if(kraTotal+roleTotal>0){kraWeight=kraTotal;roleWeight=roleTotal;source='KRA/Role records';}else{kraWeight=80;roleWeight=20;source='default 80/20';}}const total=numberValue(kraWeight,0)+numberValue(roleWeight,0);if(total>0&&Math.abs(total-100)>0.01){kraWeight=numberValue(kraWeight,0)*100/total;roleWeight=numberValue(roleWeight,0)*100/total;source=source+' normalized';}state.settings.kraWeight=round2(kraWeight);state.settings.roleWeight=round2(roleWeight);console.log('PERFORMANCE WEIGHTS AUTO RESOLVED:',{kraWeight:state.settings.kraWeight,roleWeight:state.settings.roleWeight,source:source});return state.settings}
-function calculateScores(){const goals=[];state.kras.forEach(p=>p.goals.forEach(g=>goals.push(g)));const selfKra=weightedRating(goals,g=>g.Self_Rating,g=>g.Weightage),headKra=weightedRating(goals,g=>g.Appraiser_Rating,g=>g.Weightage),selfRole=weightedRating(state.competencies,a=>a.Rating,a=>a.Weightage),headRole=weightedRating(state.competencies,a=>a.Appraiser_Rating,a=>a.Weightage),kw=state.settings.kraWeight,rw=state.settings.roleWeight,total=kw+rw,selfOverall=total?(selfKra*kw+selfRole*rw)/total:0,headOverall=total?(headKra*kw+headRole*rw)/total:0,finalKra=(selfKra*FINAL_SELF_WEIGHT+headKra*FINAL_HEAD_WEIGHT)/(FINAL_SELF_WEIGHT+FINAL_HEAD_WEIGHT),finalRole=(selfRole*FINAL_SELF_WEIGHT+headRole*FINAL_HEAD_WEIGHT)/(FINAL_SELF_WEIGHT+FINAL_HEAD_WEIGHT),finalOverall=(selfOverall*FINAL_SELF_WEIGHT+headOverall*FINAL_HEAD_WEIGHT)/(FINAL_SELF_WEIGHT+FINAL_HEAD_WEIGHT);return{selfKra:round2(selfKra),headKra:round2(headKra),selfRole:round2(selfRole),headRole:round2(headRole),selfOverall:round2(selfOverall),headOverall:round2(headOverall),finalKra:round2(finalKra),finalRole:round2(finalRole),finalOverall:round2(finalOverall)}}
+function renderKras(){document.getElementById('kraArea').innerHTML=state.kras.length?state.kras.map(p=>'<div class="kra-card"><div class="goal-head">'+esc(textValue(p.kra.KRA_Name))+' <span style="font-weight:400;color:var(--muted)">- KRA Weight '+esc(textValue(p.kra.Weightage))+'%</span></div><div style="font-size:12px;color:var(--muted)">'+esc(textValue(p.kra.Description))+'</div>'+p.goals.map(g=>'<div class="goal-grid"><div><label>Task</label><div class="readonly">'+esc(fullGoalText(g))+'</div></div><div><label>Achievement</label><div class="readonly">'+esc(textValue(g.Achievement)||'-')+'</div></div><div><label>Weight</label><div class="readonly">'+esc(textValue(g.Weightage))+'%</div></div><div><label>Self</label><div class="readonly">'+esc(textValue(g.Self_Rating).trim()===''?'—':textValue(g.Self_Rating))+'</div></div><div><label>Head</label><div class="readonly">'+esc(textValue(g.Appraiser_Rating).trim()===''?'—':textValue(g.Appraiser_Rating))+'</div></div></div>').join('')+'</div>').join(''):'<div class="readonly">No KRA records found.</div>'}
+function renderAttrs(){document.getElementById('attrArea').innerHTML=state.competencies.length?state.competencies.map(a=>'<div class="attr-grid"><div><label>Attribute</label><div class="readonly">'+esc(textValue(a.Attribute_Name))+'</div></div><div><label>Weight</label><div class="readonly">'+esc(textValue(a.Weightage))+'%</div></div><div><label>Self</label><div class="readonly">'+esc(textValue(a.Rating).trim()===''?'—':textValue(a.Rating))+'</div></div><div><label>Head</label><div class="readonly">'+esc(textValue(a.Appraiser_Rating).trim()===''?'—':textValue(a.Appraiser_Rating))+'</div></div></div>').join(''):'<div class="readonly">No Role Attributes found.</div>'}
+function explicitRating(value){
+  const raw=String(textValue(value)).trim();
+  if(raw==='')return null;
+  const n=Number(raw);
+  if(!Number.isFinite(n)||n<0||n>5)return null;
+  return n;
+}
+function sectionRating(items,ratingGetter,weightGetter,required){
+  const rows=Array.isArray(items)?items:[];
+  if(!required)return {value:0,complete:true,total:rows.length,rated:rows.length,missing:0};
+  if(!rows.length)return {value:null,complete:false,total:0,rated:0,missing:1};
+  let weighted=0,totalWeight=0,plain=0,rated=0,missing=0;
+  rows.forEach(function(item){
+    const rating=explicitRating(ratingGetter(item));
+    if(rating===null){missing++;return;}
+    const weight=Math.max(0,numberValue(weightGetter(item),0));
+    rated++;plain+=rating;
+    if(weight>0){weighted+=rating*weight;totalWeight+=weight;}
+  });
+  const value=rated===0?null:(totalWeight>0?weighted/totalWeight:plain/rated);
+  return {value:value,complete:missing===0&&rated===rows.length,total:rows.length,rated:rated,missing:missing};
+}
+function resolvePerformanceWeights(){
+  const reviewKra=optionalNumber(state.review&&state.review.KRA_Section_Weight);
+  const reviewRole=optionalNumber(state.review&&state.review.Role_Attribute_Weight);
+  let kraWeight=null,roleWeight=null,source='';
+  if(reviewKra!==null&&reviewRole!==null&&Math.abs((reviewKra+reviewRole)-100)<0.01){
+    kraWeight=reviewKra;roleWeight=reviewRole;source='Review';
+  }else{
+    const kraTotal=state.kras.reduce((sum,p)=>sum+Math.max(0,numberValue(p&&p.kra&&p.kra.Weightage,0)),0);
+    const roleTotal=state.competencies.reduce((sum,a)=>sum+Math.max(0,numberValue(a&&a.Weightage,0)),0);
+    if(kraTotal+roleTotal>0&&Math.abs((kraTotal+roleTotal)-100)<0.01){
+      kraWeight=kraTotal;roleWeight=roleTotal;source='KRA/Role records';
+    }else{
+      kraWeight=80;roleWeight=20;source='default 80/20';
+    }
+  }
+  state.settings.kraWeight=round2(kraWeight);state.settings.roleWeight=round2(roleWeight);
+  console.log('PERFORMANCE WEIGHTS RESOLVED:',{kraWeight:state.settings.kraWeight,roleWeight:state.settings.roleWeight,source:source});
+  return state.settings;
+}
+function savedScore(field){return optionalNumber(state.review&&state.review[field]);}
+function calculateScores(){
+  const goals=[];state.kras.forEach(p=>p.goals.forEach(g=>goals.push(g)));
+  const kw=state.settings.kraWeight,rw=state.settings.roleWeight,total=kw+rw;
+  const selfKraSec=sectionRating(goals,g=>g.Self_Rating,g=>g.Weightage,kw>0);
+  const headKraSec=sectionRating(goals,g=>g.Appraiser_Rating,g=>g.Weightage,kw>0);
+  const selfRoleSec=sectionRating(state.competencies,a=>a.Rating,a=>a.Weightage,rw>0);
+  const headRoleSec=sectionRating(state.competencies,a=>a.Appraiser_Rating,a=>a.Weightage,rw>0);
+
+  const selfKraSaved=savedScore('Self_KRA_Rating'), headKraSaved=savedScore('Head_KRA_Rating');
+  const selfRoleSaved=savedScore('Self_Role_Rating'), headRoleSaved=savedScore('Head_Role_Rating');
+  const selfOverallSaved=savedScore('Self_Overall_Rating'), headOverallSaved=savedScore('Head_Overall_Rating');
+  const finalSaved=savedScore('Final_Appraisal_Rating');
+
+  // Prefer the exact detailed records when the section is complete.
+  // Use the frozen Review summary only as a fallback when a report field is not returned.
+  const selfKra=selfKraSec.complete?selfKraSec.value:selfKraSaved;
+  const headKra=headKraSec.complete?headKraSec.value:headKraSaved;
+  const selfRole=selfRoleSec.complete?selfRoleSec.value:selfRoleSaved;
+  const headRole=headRoleSec.complete?headRoleSec.value:headRoleSaved;
+
+  const selfComplete=(selfKra!==null)&&(rw<=0||selfRole!==null);
+  const headComplete=(headKra!==null)&&(rw<=0||headRole!==null);
+  const selfOverallFromDetails=selfKraSec.complete&&selfRoleSec.complete&&total>0?((selfKraSec.value||0)*kw+(selfRoleSec.value||0)*rw)/total:null;
+  const headOverallFromDetails=headKraSec.complete&&headRoleSec.complete&&total>0?((headKraSec.value||0)*kw+(headRoleSec.value||0)*rw)/total:null;
+  const selfOverall=selfOverallFromDetails!==null?selfOverallFromDetails:(selfOverallSaved!==null?selfOverallSaved:(selfComplete&&total>0?((selfKra||0)*kw+(selfRole||0)*rw)/total:null));
+  const headOverall=headOverallFromDetails!==null?headOverallFromDetails:(headOverallSaved!==null?headOverallSaved:(headComplete&&total>0?((headKra||0)*kw+(headRole||0)*rw)/total:null));
+  const finalKra=selfKra!==null&&headKra!==null?((selfKra||0)*FINAL_SELF_WEIGHT+(headKra||0)*FINAL_HEAD_WEIGHT)/(FINAL_SELF_WEIGHT+FINAL_HEAD_WEIGHT):null;
+  const finalRole=(rw<=0)?0:(selfRole!==null&&headRole!==null?((selfRole||0)*FINAL_SELF_WEIGHT+(headRole||0)*FINAL_HEAD_WEIGHT)/(FINAL_SELF_WEIGHT+FINAL_HEAD_WEIGHT):null);
+  const finalFromDetails=selfOverallFromDetails!==null&&headOverallFromDetails!==null?(selfOverallFromDetails*FINAL_SELF_WEIGHT+headOverallFromDetails*FINAL_HEAD_WEIGHT)/(FINAL_SELF_WEIGHT+FINAL_HEAD_WEIGHT):null;
+  const finalOverall=finalFromDetails!==null?finalFromDetails:(finalSaved!==null?finalSaved:(selfOverall!==null&&headOverall!==null?(selfOverall*FINAL_SELF_WEIGHT+headOverall*FINAL_HEAD_WEIGHT)/(FINAL_SELF_WEIGHT+FINAL_HEAD_WEIGHT):null));
+
+  const headRoleDetailsComplete=(rw<=0)||headRoleSec.complete;
+  const headKraDetailsComplete=(kw<=0)||headKraSec.complete;
+  const selfRoleDetailsComplete=(rw<=0)||selfRoleSec.complete;
+  const selfKraDetailsComplete=(kw<=0)||selfKraSec.complete;
+  return {
+    selfKra:selfKra===null?null:round2(selfKra),headKra:headKra===null?null:round2(headKra),
+    selfRole:selfRole===null?null:round2(selfRole),headRole:headRole===null?null:round2(headRole),
+    selfOverall:selfOverall===null?null:round2(selfOverall),headOverall:headOverall===null?null:round2(headOverall),
+    finalKra:finalKra===null?null:round2(finalKra),finalRole:finalRole===null?null:round2(finalRole),finalOverall:finalOverall===null?null:round2(finalOverall),
+    selfComplete:selfComplete,headComplete:headComplete,
+    selfKraDetailsComplete:selfKraDetailsComplete,headKraDetailsComplete:headKraDetailsComplete,
+    selfRoleDetailsComplete:selfRoleDetailsComplete,headRoleDetailsComplete:headRoleDetailsComplete
+  };
+}
 function ratingLabel(v){const n=numberValue(v,0);if(n>=4.5)return'Outstanding';if(n>=4)return'Exceeds Expectations';if(n>=3)return'Meets Expectations';if(n>=2)return'Needs Improvement';return'Unacceptable'}
-function renderSummary(){const s=calculateScores();document.getElementById('sumSelfKra').textContent=s.selfKra.toFixed(2);document.getElementById('sumHeadKra').textContent=s.headKra.toFixed(2);document.getElementById('sumFinalKra').textContent=s.finalKra.toFixed(2);document.getElementById('sumSelfRole').textContent=s.selfRole.toFixed(2);document.getElementById('sumHeadRole').textContent=s.headRole.toFixed(2);document.getElementById('sumFinalRole').textContent=s.finalRole.toFixed(2);document.getElementById('sumSelfOverall').textContent=s.selfOverall.toFixed(2);document.getElementById('sumHeadOverall').textContent=s.headOverall.toFixed(2);document.getElementById('sumFinalOverall').textContent=s.finalOverall.toFixed(2)+' - '+ratingLabel(s.finalOverall)}
+function displayScore(value){return value===null?'—':Number(value).toFixed(2)}
+function renderSummary(){
+  const s=calculateScores();
+  document.getElementById('sumSelfKra').textContent=displayScore(s.selfKra);
+  document.getElementById('sumHeadKra').textContent=displayScore(s.headKra);
+  document.getElementById('sumFinalKra').textContent=displayScore(s.finalKra);
+  document.getElementById('sumSelfRole').textContent=displayScore(s.selfRole);
+  document.getElementById('sumHeadRole').textContent=displayScore(s.headRole);
+  document.getElementById('sumFinalRole').textContent=displayScore(s.finalRole);
+  document.getElementById('sumSelfOverall').textContent=displayScore(s.selfOverall);
+  document.getElementById('sumHeadOverall').textContent=displayScore(s.headOverall);
+  document.getElementById('sumFinalOverall').textContent=s.finalOverall===null?'—':s.finalOverall.toFixed(2)+' - '+ratingLabel(s.finalOverall);
+
+  const missing=[];
+  if(!s.selfKraDetailsComplete)missing.push('Goal_Report: Self_Rating');
+  if(!s.headKraDetailsComplete)missing.push('Goal_Report: Appraiser_Rating');
+  if(!s.selfRoleDetailsComplete)missing.push('Competency_Report: Rating');
+  if(!s.headRoleDetailsComplete)missing.push('Competency_Report: Appraiser_Rating');
+  if(missing.length){
+    setStatus('Some detailed rating fields are missing from the report response: '+missing.join(', ')+'. Summary uses saved Review scores where available.',false);
+  }
+}
+function validateHrCalculation(){
+  const s=calculateScores();
+  if(s.selfOverall===null)return 'Employee overall rating is incomplete.';
+  if(s.headOverall===null)return 'Department Head overall rating is incomplete.';
+  if(s.finalOverall===null)return 'Final appraisal rating cannot be calculated.';
+  if(state.settings.roleWeight>0&&!s.headRoleDetailsComplete){
+    return 'Department Head Role Attribute ratings are not available in Competency_Report. Add Appraiser_Rating to the visible fields of Competency_Report, then reload before final approval or PDF.';
+  }
+  if(state.settings.kraWeight>0&&!s.headKraDetailsComplete){
+    return 'Department Head Task ratings are not available in Goal_Report. Add Appraiser_Rating to the visible fields of Goal_Report, then reload.';
+  }
+  return '';
+}
 async function finalApprove(){
   if(!state.review)return;
+  const calculationProblem=validateHrCalculation();
+  if(calculationProblem){showModal('Rating calculation incomplete',calculationProblem,'error');return;}
   document.getElementById('approveBtn').disabled=true;
   setStatus('Final approving...',null);
   try{
@@ -148,7 +310,7 @@ async function finalApprove(){
   }
 }
 function printCell(v){const s=String(v===null||v===undefined?'':v).trim();return esc(s||'-')}function printMultiline(v){return '<div class="print-text">'+printCell(v)+'</div>'}
-function downloadPdf(){if(!state.review){showModal('Download PDF','Load an appraisal first.','error');return}const emp=findEmployee(document.getElementById('empSelect').value),q=document.getElementById('quarterSelect').value,y=document.getElementById('yearSelect').value,s=calculateScores(),labels={Q1:'Q1: April to June',Q2:'Q2: July to September',Q3:'Q3: October - December',Q4:'Q4: January to March'};let h='<div class="print-doc"><div class="print-title">Performance Appraisal Form</div><div class="print-quarters">'+Object.keys(labels).map(k=>'<span class="print-quarter '+(k===q?'active':'')+'">'+esc(labels[k])+(k==='Q4'?' '+esc(y):'')+'</span>').join('')+'</div>';h+='<table class="print-meta"><tr><td><strong>Name:</strong> '+printCell(emp&&emp.name)+'</td><td><strong>Department:</strong> '+printCell(state.review.Department)+'</td></tr><tr><td><strong>Name of Appraiser:</strong> '+printCell(state.review.Appraiser_Name)+'</td><td><strong>Period:</strong> '+printCell(q)+' / '+printCell(y)+'</td></tr></table>';h+='<div class="print-section-title">Performance Parameter, Targets and Achievements - KRA Section Weight '+printCell(state.settings.kraWeight)+'%</div>';state.kras.forEach((p,i)=>{h+='<div class="print-target"><div class="print-target-title">Target-'+(i+1)+': '+printCell(p.kra.KRA_Name)+' | KRA Weight '+printCell(p.kra.Weightage)+'%</div>';if(textValue(p.kra.Description).trim())h+='<div style="border:1px solid #000;border-bottom:0;padding:6px 7px"><strong>Description:</strong> '+printMultiline(p.kra.Description)+'</div>';h+='<table class="print-table"><thead><tr><th>Task</th><th>Achievement</th><th>Weight</th><th>Self</th><th>Appraiser</th></tr></thead><tbody>'+p.goals.map(g=>'<tr><td>'+printMultiline(fullGoalText(g))+'</td><td>'+printMultiline(g.Achievement)+'</td><td>'+printCell(g.Weightage)+'%</td><td>'+printCell(g.Self_Rating)+'</td><td>'+printCell(g.Appraiser_Rating)+'</td></tr>').join('')+'</tbody></table></div>'});h+='<div class="print-section-title">Appraiser\'s / HOD\'s Remark</div><table class="print-table"><tr><td>'+printMultiline(state.review.Appraiser_Comments)+'</td></tr></table>';h+='<div class="print-section-title">Facilitating / Constraining Factors and Significant Contribution</div><table class="print-table"><tr><th>Facilitating Factors</th><td>'+printMultiline(state.review.Facilitating_Factors1)+'</td></tr><tr><th>Constraining Factors</th><td>'+printMultiline(state.review.Constraining_Factors)+'</td></tr><tr><th>Outstanding Achievement / Significant Contribution</th><td>'+printMultiline(state.review.Outstanding_Achievement)+'</td></tr><tr><th>Comments of Appraiser</th><td>'+printMultiline(state.review.Appraiser_Comments)+'</td></tr></table>';h+='<div class="print-section-title">Appraisal on Role Attributes - '+printCell(state.settings.roleWeight)+'% Weightage</div><table class="print-table"><thead><tr><th>S.No</th><th>Role Attribute</th><th>Weight</th><th>Self Rating</th><th>Appraiser Rating</th></tr></thead><tbody>'+state.competencies.map((a,i)=>'<tr><td>'+(i+1)+'</td><td>'+printCell(a.Attribute_Name)+'</td><td>'+printCell(a.Weightage)+'%</td><td>'+printCell(a.Rating)+'</td><td>'+printCell(a.Appraiser_Rating)+'</td></tr>').join('')+'</tbody></table>';h+='<div class="print-section-title">My Learnings</div><table class="print-table"><tr><td>'+printMultiline(state.review.My_Learnings)+'</td></tr></table>';h+='<div class="print-section-title">Training Need Identification</div><table class="print-table"><thead><tr><th>Training Need</th><th>Expected Benefit</th><th>How Fulfilled</th></tr></thead><tbody>'+(state.training.length?state.training.map(t=>'<tr><td>'+printMultiline(t.Training_Need)+'</td><td>'+printMultiline(t.Expected_Benefit)+'</td><td>'+printMultiline(t.How_Fulfilled)+'</td></tr>').join(''):'<tr><td colspan="3">No training needs recorded.</td></tr>')+'</tbody></table>';h+='<div class="print-section-title">Overall Performance Rating</div><table class="print-table print-summary"><tr><td>Employee Overall</td><td>'+s.selfOverall.toFixed(2)+' / 5</td><td>Department Head Overall</td><td>'+s.headOverall.toFixed(2)+' / 5</td></tr><tr><td colspan="3">Final Appraisal Rating</td><td>'+s.finalOverall.toFixed(2)+' / 5 - '+printCell(ratingLabel(s.finalOverall))+'</td></tr></table><div style="margin-top:14px;font-size:10px">Signature of appraisee confirms that feedback has been given and the rating has been discussed with the appraiser.</div><div class="print-signatures"><div class="print-signature">Signature Appraisee</div><div class="print-signature">Signature Appraiser</div><div class="print-signature">Signature HOD</div></div></div>';document.getElementById('printArea').innerHTML=h;setTimeout(()=>window.print(),100)}
+function downloadPdf(){if(!state.review){showModal('Download PDF','Load an appraisal first.','error');return}const calculationProblem=validateHrCalculation();if(calculationProblem){showModal('PDF not ready',calculationProblem,'error');return;}const emp=findEmployee(document.getElementById('empSelect').value),q=document.getElementById('quarterSelect').value,y=document.getElementById('yearSelect').value,s=calculateScores(),labels={Q1:'Q1: April to June',Q2:'Q2: July to September',Q3:'Q3: October - December',Q4:'Q4: January to March'};let h='<div class="print-doc"><div class="print-title">Performance Appraisal Form</div><div class="print-quarters">'+Object.keys(labels).map(k=>'<span class="print-quarter '+(k===q?'active':'')+'">'+esc(labels[k])+(k==='Q4'?' '+esc(y):'')+'</span>').join('')+'</div>';h+='<table class="print-meta"><tr><td><strong>Name:</strong> '+printCell(emp&&emp.name)+'</td><td><strong>Department:</strong> '+printCell(state.review.Department)+'</td></tr><tr><td><strong>Name of Appraiser:</strong> '+printCell(state.review.Appraiser_Name)+'</td><td><strong>Period:</strong> '+printCell(q)+' / '+printCell(y)+'</td></tr></table>';h+='<div class="print-section-title">Performance Parameter, Targets and Achievements - KRA Section Weight '+printCell(state.settings.kraWeight)+'%</div>';state.kras.forEach((p,i)=>{h+='<div class="print-target"><div class="print-target-title">Target-'+(i+1)+': '+printCell(p.kra.KRA_Name)+' | KRA Weight '+printCell(p.kra.Weightage)+'%</div>';if(textValue(p.kra.Description).trim())h+='<div style="border:1px solid #000;border-bottom:0;padding:6px 7px"><strong>Description:</strong> '+printMultiline(p.kra.Description)+'</div>';h+='<table class="print-table"><thead><tr><th>Task</th><th>Achievement</th><th>Weight</th><th>Self</th><th>Appraiser</th></tr></thead><tbody>'+p.goals.map(g=>'<tr><td>'+printMultiline(fullGoalText(g))+'</td><td>'+printMultiline(g.Achievement)+'</td><td>'+printCell(g.Weightage)+'%</td><td>'+printCell(g.Self_Rating)+'</td><td>'+printCell(g.Appraiser_Rating)+'</td></tr>').join('')+'</tbody></table></div>'});h+='<div class="print-section-title">Appraiser\'s / HOD\'s Remark</div><table class="print-table"><tr><td>'+printMultiline(state.review.Appraiser_Comments)+'</td></tr></table>';h+='<div class="print-section-title">Facilitating / Constraining Factors and Significant Contribution</div><table class="print-table"><tr><th>Facilitating Factors</th><td>'+printMultiline(state.review.Facilitating_Factors1)+'</td></tr><tr><th>Constraining Factors</th><td>'+printMultiline(state.review.Constraining_Factors)+'</td></tr><tr><th>Outstanding Achievement / Significant Contribution</th><td>'+printMultiline(state.review.Outstanding_Achievement)+'</td></tr><tr><th>Comments of Appraiser</th><td>'+printMultiline(state.review.Appraiser_Comments)+'</td></tr></table>';h+='<div class="print-section-title">Appraisal on Role Attributes - '+printCell(state.settings.roleWeight)+'% Weightage</div><table class="print-table"><thead><tr><th>S.No</th><th>Role Attribute</th><th>Weight</th><th>Self Rating</th><th>Appraiser Rating</th></tr></thead><tbody>'+state.competencies.map((a,i)=>'<tr><td>'+(i+1)+'</td><td>'+printCell(a.Attribute_Name)+'</td><td>'+printCell(a.Weightage)+'%</td><td>'+printCell(a.Rating)+'</td><td>'+printCell(a.Appraiser_Rating)+'</td></tr>').join('')+'</tbody></table>';h+='<div class="print-section-title">My Learnings</div><table class="print-table"><tr><td>'+printMultiline(state.review.My_Learnings)+'</td></tr></table>';h+='<div class="print-section-title">Training Need Identification</div><table class="print-table"><thead><tr><th>Training Need</th><th>Expected Benefit</th><th>How Fulfilled</th></tr></thead><tbody>'+(state.training.length?state.training.map(t=>'<tr><td>'+printMultiline(t.Training_Need)+'</td><td>'+printMultiline(t.Expected_Benefit)+'</td><td>'+printMultiline(t.How_Fulfilled)+'</td></tr>').join(''):'<tr><td colspan="3">No training needs recorded.</td></tr>')+'</tbody></table>';h+='<div class="print-section-title">Overall Performance Rating</div><table class="print-table print-summary"><tr><td>Employee Overall</td><td>'+s.selfOverall.toFixed(2)+' / 5</td><td>Department Head Overall</td><td>'+s.headOverall.toFixed(2)+' / 5</td></tr><tr><td colspan="3">Final Appraisal Rating</td><td>'+s.finalOverall.toFixed(2)+' / 5 - '+printCell(ratingLabel(s.finalOverall))+'</td></tr></table><div style="margin-top:14px;font-size:10px">Signature of appraisee confirms that feedback has been given and the rating has been discussed with the appraiser.</div><div class="print-signatures"><div class="print-signature">Signature Appraisee</div><div class="print-signature">Signature Appraiser</div><div class="print-signature">Signature HOD</div></div></div>';document.getElementById('printArea').innerHTML=h;setTimeout(()=>window.print(),100)}
 if(window.ZOHO&&ZOHO.CREATOR){ZOHO.CREATOR.init().then(loadInitial).catch(err=>friendlyError(err,'Creator widget could not be initialized.'))}else{showModal('Creator SDK not detected','Open this page inside Zoho Creator.','error')}
 </script>
 </body>
